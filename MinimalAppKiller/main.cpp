@@ -82,6 +82,7 @@ namespace
     // shortcut: sized for the primary monitor's DPI only, handle WM_DPICHANGED if mixed-DPI setups matter
     int g_dpi = 96;
     NOTIFYICONDATAW g_trayIcon{};
+    UINT g_taskbarCreated = 0; // registered message Explorer broadcasts when the taskbar is (re)created
     bool g_trayBalloonShown = false;
     bool g_suppressListNotifications = false;
 
@@ -90,11 +91,12 @@ namespace
     std::atomic<unsigned long long> g_killCount{0};
     HANDLE g_workerStopEvent = nullptr;
 
-    // Processes that must never be added as kill targets.
+    // Processes that must never be kill targets (checked when adding and when loading settings).
+    // explorer.exe and taskmgr.exe are here because killing both at every sign-in locks the user out.
     const std::unordered_set<std::wstring> kProtectedProcesses = {
         L"minimalappkiller.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe",
         L"services.exe", L"lsass.exe", L"smss.exe", L"svchost.exe",
-        L"system", L"system idle process", L"dwm.exe"};
+        L"dwm.exe", L"explorer.exe", L"taskmgr.exe"};
 
     // Scales a 96-DPI pixel measurement to the display.
     int S(int px)
@@ -193,11 +195,13 @@ namespace
                     payload = payload.substr(0, sep);
                 }
                 payload = Trim(payload);
-                if (payload.empty())
+                const std::wstring lowered = ToLower(payload);
+                // The file is editable by anything running as this user, so re-apply the protection here.
+                if (payload.empty() || kProtectedProcesses.count(lowered) != 0)
                 {
                     continue;
                 }
-                if (seen.insert(ToLower(payload)).second)
+                if (seen.insert(lowered).second)
                 {
                     state.apps.push_back({payload, enabled});
                 }
@@ -205,15 +209,26 @@ namespace
         }
     }
 
-    void SaveSettings(const AppState &state)
+    // Writes a temp file and swaps it in, so a crash or power cut mid-write never leaves a half-written list.
+    bool SaveSettings(const AppState &state)
     {
-        std::ofstream file(SettingsPath(), std::ios::trunc);
+        const std::filesystem::path path = SettingsPath();
+        if (path.empty())
+        {
+            return false;
+        }
+        std::filesystem::path temp = path;
+        temp += L".tmp";
+
+        std::ofstream file(temp, std::ios::trunc);
         file << "# MinimalAppKiller settings\n";
         file << "active=" << (state.active ? 1 : 0) << "\n";
         for (const AppEntry &app : state.apps)
         {
             file << "app=" << WideToUtf8(app.name) << "|" << (app.enabled ? 1 : 0) << "\n";
         }
+        file.close();
+        return file && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
 
     // ---------------- Run-on-startup (HKCU Run key) ----------------
@@ -282,16 +297,21 @@ namespace
         return pids;
     }
 
-    bool KillProcessByPid(DWORD pid)
+    bool KillProcessByPid(DWORD pid, const std::unordered_set<std::wstring> &targets)
     {
-        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+        HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (process == nullptr)
         {
             return false;
         }
-        const BOOL terminated = TerminateProcess(process, 1);
+        // The PID came from a snapshot and may since have been reused, so check the name on the open handle.
+        std::wstring image(UNICODE_STRING_MAX_CHARS, L'\0');
+        DWORD size = static_cast<DWORD>(image.size());
+        const bool killed = QueryFullProcessImageNameW(process, 0, image.data(), &size) &&
+                            targets.count(ToLower(std::filesystem::path(image.substr(0, size)).filename().wstring())) != 0 &&
+                            TerminateProcess(process, 1);
         CloseHandle(process);
-        return terminated != FALSE;
+        return killed;
     }
 
     void WorkerLoop()
@@ -322,7 +342,7 @@ namespace
             unsigned int killed = 0;
             for (const DWORD pid : FindTargetPids(targets))
             {
-                if (KillProcessByPid(pid))
+                if (KillProcessByPid(pid, targets))
                 {
                     ++killed;
                 }
@@ -337,18 +357,23 @@ namespace
 
     // ---------------- Tray icon ----------------
 
+    // Also called when Explorer restarts (TaskbarCreated), because that drops every tray icon.
     void AddTrayIcon(HWND hwnd)
     {
-        g_trayIcon = {};
-        g_trayIcon.cbSize = sizeof(g_trayIcon);
-        g_trayIcon.hWnd = hwnd;
-        g_trayIcon.uID = kTrayIconId;
-        g_trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        g_trayIcon.uCallbackMessage = WM_TRAYICON;
-        g_trayIcon.hIcon = static_cast<HICON>(LoadImageW(g_instance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
-                                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
-        lstrcpynW(g_trayIcon.szTip, kWindowTitle, ARRAYSIZE(g_trayIcon.szTip));
+        if (g_trayIcon.cbSize == 0)
+        {
+            g_trayIcon.cbSize = sizeof(g_trayIcon);
+            g_trayIcon.hWnd = hwnd;
+            g_trayIcon.uID = kTrayIconId;
+            g_trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            g_trayIcon.uCallbackMessage = WM_TRAYICON;
+            g_trayIcon.hIcon = static_cast<HICON>(LoadImageW(g_instance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
+                                                             GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+            lstrcpynW(g_trayIcon.szTip, kWindowTitle, ARRAYSIZE(g_trayIcon.szTip));
+            g_trayIcon.uVersion = NOTIFYICON_VERSION_4; // keyboard events and WM_CONTEXTMENU with anchor coordinates
+        }
         Shell_NotifyIconW(NIM_ADD, &g_trayIcon);
+        Shell_NotifyIconW(NIM_SETVERSION, &g_trayIcon);
     }
 
     void RemoveTrayIcon()
@@ -377,7 +402,7 @@ namespace
         g_trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     }
 
-    void ShowTrayMenu(HWND hwnd)
+    void ShowTrayMenu(HWND hwnd, int x, int y)
     {
         bool active = false;
         {
@@ -394,10 +419,9 @@ namespace
         AppendMenuW(menu, MF_STRING, IDM_TRAY_EXIT, L"E&xit");
         SetMenuDefaultItem(menu, IDM_TRAY_OPEN, FALSE);
 
-        POINT cursor{};
-        GetCursorPos(&cursor);
         SetForegroundWindow(hwnd);
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, hwnd, nullptr);
+        TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, 0, hwnd, nullptr);
+        PostMessageW(hwnd, WM_NULL, 0, 0); // documented fix so the menu opens reliably next time
         DestroyMenu(menu);
     }
 
@@ -454,21 +478,30 @@ namespace
 
     void PersistState()
     {
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        SaveSettings(g_state);
+        bool saved = false;
+        {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            saved = SaveSettings(g_state);
+        }
+        if (!saved)
+        {
+            MessageBoxW(g_mainWindow, L"Could not save settings. This change will be lost when the app closes.",
+                        kWindowTitle, MB_OK | MB_ICONWARNING);
+        }
     }
 
     void AddAppFromEdit(HWND hwnd)
     {
         wchar_t buffer[260]{};
         GetWindowTextW(g_editApp, buffer, ARRAYSIZE(buffer));
-        std::wstring name = Trim(buffer);
+        // Process names have no folder, so a pasted full path is cut down to its file name.
+        std::wstring name = std::filesystem::path(Trim(buffer)).filename().wstring();
         if (name.empty())
         {
             return;
         }
 
-        if (name.find(L'.') == std::wstring::npos)
+        if (!ToLower(name).ends_with(L".exe")) // "com.docker.backend" -> "com.docker.backend.exe"
         {
             name += L".exe";
         }
@@ -481,18 +514,21 @@ namespace
             return;
         }
 
+        bool duplicate = false;
         {
             std::lock_guard<std::mutex> lock(g_stateMutex);
-            for (const AppEntry &app : g_state.apps)
+            duplicate = std::any_of(g_state.apps.begin(), g_state.apps.end(), [&](const AppEntry &app)
+                                    { return ToLower(app.name) == lowered; });
+            if (!duplicate)
             {
-                if (ToLower(app.name) == lowered)
-                {
-                    MessageBoxW(hwnd, L"That app is already in the list.", kWindowTitle,
-                                MB_OK | MB_ICONINFORMATION);
-                    return;
-                }
+                g_state.apps.push_back({name, true});
             }
-            g_state.apps.push_back({name, true});
+        }
+        // Shown after the lock is released, so the worker keeps killing while the box is open.
+        if (duplicate)
+        {
+            MessageBoxW(hwnd, L"That app is already in the list.", kWindowTitle, MB_OK | MB_ICONINFORMATION);
+            return;
         }
 
         SetWindowTextW(g_editApp, L"");
@@ -702,6 +738,9 @@ namespace
         {
         case WM_CREATE:
             CreateControls(hwnd);
+            g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+            // Explorer runs unelevated; without this an elevated copy never hears that the taskbar is back.
+            ChangeWindowMessageFilterEx(hwnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
             AddTrayIcon(hwnd);
             RefreshListView();
             UpdateStatus();
@@ -831,15 +870,15 @@ namespace
             break;
         }
 
-        case WM_TRAYICON:
+        case WM_TRAYICON: // NOTIFYICON_VERSION_4: event in LOWORD(lParam), anchor point in wParam
             switch (LOWORD(lParam))
             {
             case WM_LBUTTONDBLCLK:
+            case NIN_KEYSELECT: // Enter or Space on the focused icon
                 SendMessageW(hwnd, WM_COMMAND, IDM_TRAY_OPEN, 0);
                 break;
-            case WM_RBUTTONUP:
-            case WM_CONTEXTMENU:
-                ShowTrayMenu(hwnd);
+            case WM_CONTEXTMENU: // right-click, or the menu key / Shift+F10
+                ShowTrayMenu(hwnd, GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam));
                 break;
             default:
                 break;
@@ -861,6 +900,11 @@ namespace
             return 0;
 
         default:
+            if (g_taskbarCreated != 0 && message == g_taskbarCreated)
+            {
+                AddTrayIcon(hwnd);
+                return 0;
+            }
             break;
         }
 

@@ -15,10 +15,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Add MSBuild to PATH
-        uses: microsoft/setup-msbuild@v2
+        uses: microsoft/setup-msbuild@v3
 
       - name: Build (Release x64)
         run: msbuild MinimalAppKiller.sln /t:Build /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143
@@ -28,14 +28,14 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\MinimalAppKiller.iss /DAppVersion=0.0.0
 
       - name: Upload executable artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MinimalAppKiller-windows
           path: x64/Release/MinimalAppKiller.exe
           retention-days: 14
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MinimalAppKiller-installer
           path: dist/*.exe

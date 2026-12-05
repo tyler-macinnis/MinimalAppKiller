@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-04
+
+### Added
+
+- The tray icon works from the keyboard: Enter or Space opens the window, the menu key opens the menu.
+
+### Changed
+
+- `explorer.exe` and `taskmgr.exe` are now protected and cannot be added. Existing entries for them are dropped.
+- Pasting a full path keeps only the file name, and `.exe` is added unless the name already ends in it.
+
+### Fixed
+
+- The tray icon now comes back after Windows Explorer restarts, instead of leaving the app running with no way to quit.
+- Apps kept running while the "already in the list" message was open.
+- Protected processes could still be killed if they were written into `settings.ini` by hand.
+- Settings could be lost if the app or PC stopped mid-save, and failed saves went unnoticed. They are now saved safely and a failure shows a warning.
+- A process that took over a just-closed target's ID could be killed by mistake.
+- Uninstalling left a broken startup entry if "Run on startup" was turned on in the app.
+
 ## [1.1.0] - 2026-11-17
 
 ### Added

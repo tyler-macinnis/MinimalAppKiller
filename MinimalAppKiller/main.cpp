@@ -65,20 +65,25 @@ namespace
     HWND g_editApp = nullptr;
     HWND g_statusLabel = nullptr;
     HWND g_stateLabel = nullptr;
+    HWND g_messageLabel = nullptr;
     HWND g_toggleButton = nullptr;
     HWND g_startupCheck = nullptr;
-    // Windows 11 surface and text colours; the app follows the system light/dark setting.
+    // Windows 11 (WinUI) surface, text and InfoBar colours; the app follows the system light/dark setting.
     struct Theme
     {
-        COLORREF window, card, text, subtle, active, paused;
+        COLORREF window, card, stroke, text, subtle, active, paused, activeBg, pausedBg;
     };
-    constexpr Theme kLight{RGB(243, 243, 243), RGB(255, 255, 255), RGB(27, 27, 27),
-                           RGB(96, 96, 96), RGB(15, 123, 15), RGB(157, 93, 0)};
-    constexpr Theme kDark{RGB(32, 32, 32), RGB(43, 43, 43), RGB(255, 255, 255),
-                          RGB(200, 200, 200), RGB(108, 203, 95), RGB(252, 225, 0)};
+    constexpr Theme kLight{RGB(243, 243, 243), RGB(255, 255, 255), RGB(229, 229, 229), RGB(27, 27, 27),
+                           RGB(96, 96, 96), RGB(15, 123, 15), RGB(157, 93, 0), RGB(223, 246, 221),
+                           RGB(255, 244, 206)};
+    constexpr Theme kDark{RGB(32, 32, 32), RGB(43, 43, 43), RGB(29, 29, 29), RGB(255, 255, 255),
+                          RGB(200, 200, 200), RGB(108, 203, 95), RGB(252, 225, 0), RGB(57, 61, 27),
+                          RGB(67, 53, 25)};
     const Theme *g_theme = &kLight;
-    HBRUSH g_backgroundBrush = nullptr;
-    HBRUSH g_cardBrush = nullptr;
+    // Painted behind the controls by PaintBackground; LayoutControls sets them.
+    RECT g_statusCard{};
+    RECT g_statusDot{};
+    RECT g_listCard{};
     // shortcut: sized for the primary monitor's DPI only, handle WM_DPICHANGED if mixed-DPI setups matter
     int g_dpi = 96;
     NOTIFYICONDATAW g_trayIcon{};
@@ -402,14 +407,15 @@ namespace
         g_trayIcon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     }
 
+    bool IsActive()
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        return g_state.active;
+    }
+
     void ShowTrayMenu(HWND hwnd, int x, int y)
     {
-        bool active = false;
-        {
-            std::lock_guard<std::mutex> lock(g_stateMutex);
-            active = g_state.active;
-        }
-
+        const bool active = IsActive();
         HMENU menu = CreatePopupMenu();
         AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN, L"&Open Minimal App Killer");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -446,14 +452,17 @@ namespace
         }
 
         wchar_t status[160];
-        wsprintfW(status, L"Watching %u of %u app(s)  \u2022  %u process(es) terminated",
-                  static_cast<unsigned>(enabled), static_cast<unsigned>(total),
+        wsprintfW(status, L"%u of %u %s turned on  \u2022  %u closed so far",
+                  static_cast<unsigned>(enabled), static_cast<unsigned>(total), total == 1 ? L"app" : L"apps",
                   static_cast<unsigned>(g_killCount.load()));
         SetWindowTextW(g_statusLabel, status);
 
-        SetWindowTextW(g_stateLabel, active ? L"\u25CF Active" : L"\u23F8 Paused");
+        SetWindowTextW(g_stateLabel, active ? L"Active" : L"Paused");
+        // Short enough to fit on one line at the minimum window width.
+        SetWindowTextW(g_messageLabel, active ? L"Apps below are closed when they start." : L"Apps below can run until you resume.");
         SetWindowTextW(g_toggleButton, active ? L"Pause" : L"Resume");
-        InvalidateRect(g_stateLabel, nullptr, TRUE);
+        // The card changes colour with the state. Not g_mainWindow: this also runs in WM_CREATE, before it is set.
+        RedrawWindow(GetParent(g_stateLabel), &g_statusCard, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
     }
 
     void RefreshListView()
@@ -586,11 +595,6 @@ namespace
         const BOOL dark = light == 0;
         g_theme = dark ? &kDark : &kLight;
 
-        DeleteObject(g_backgroundBrush);
-        DeleteObject(g_cardBrush);
-        g_backgroundBrush = CreateSolidBrush(g_theme->window);
-        g_cardBrush = CreateSolidBrush(g_theme->card);
-
         // Title bar: dark caption buttons, and on Windows 11 the same colour as the window body.
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &g_theme->window, sizeof(COLORREF));
@@ -613,18 +617,66 @@ namespace
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 
+    // Answers WM_CTLCOLOR* with the DC brush, so there are no brush objects to create or free.
+    LRESULT ControlColors(HDC dc, COLORREF text, COLORREF background)
+    {
+        SetTextColor(dc, text);
+        SetBkColor(dc, background);
+        SetDCBrushColor(dc, background);
+        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+    }
+
+    // The status card is green while active and amber while paused.
+    COLORREF StatusFill()
+    {
+        return IsActive() ? g_theme->activeBg : g_theme->pausedBg;
+    }
+
+    // Window fill, the status card with its dot, and the list card. Themed buttons call this too (through
+    // WM_ERASEBKGND, with their own DC) to fill their rounded corners, so the Pause button blends into its card.
+    void PaintBackground(HWND hwnd, HDC dc)
+    {
+        const bool active = IsActive();
+        const int saved = SaveDC(dc);
+        RECT client{};
+        GetClientRect(hwnd, &client);
+        SelectObject(dc, GetStockObject(DC_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, g_theme->window);
+        FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+        const auto card = [&](const RECT &rect, COLORREF fill, COLORREF stroke)
+        {
+            SetDCBrushColor(dc, fill);
+            SetDCPenColor(dc, stroke);
+            RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, S(8), S(8)); // 4px corners, as in Windows 11
+        };
+        const COLORREF statusFill = StatusFill();
+        card(g_statusCard, statusFill, statusFill);
+        card(g_listCard, g_theme->card, g_theme->stroke);
+
+        // Painted rather than a control: it is decorative, since the state label beside it says the same.
+        SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(g_stateLabel, WM_GETFONT, 0, 0)));
+        SetTextColor(dc, active ? g_theme->active : g_theme->paused);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(dc, L"\u25CF", 1, &g_statusDot, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        RestoreDC(dc, saved);
+    }
+
     void CreateControls(HWND hwnd)
     {
         NONCLIENTMETRICSW metrics{};
         metrics.cbSize = sizeof(metrics);
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
+        // Windows 11 type ramp: Body 14px, Body Strong 14px semibold, Subtitle 20px semibold.
         LOGFONTW logFont = metrics.lfMessageFont;
         wcscpy_s(logFont.lfFaceName, L"Segoe UI");
-        logFont.lfHeight = -S(15);
-        // Both fonts live as long as the (only) window, so they are never freed.
+        logFont.lfHeight = -S(14);
+        // The fonts live as long as the (only) window, so they are never freed.
         const HFONT uiFont = CreateFontIndirectW(&logFont);
-        logFont.lfHeight = -S(20);
         logFont.lfWeight = FW_SEMIBOLD;
+        const HFONT strongFont = CreateFontIndirectW(&logFont);
+        logFont.lfHeight = -S(20);
         const HFONT titleFont = CreateFontIndirectW(&logFont);
 
         // Positions are set by LayoutControls; creation order is the tab order.
@@ -636,10 +688,15 @@ namespace
             return control;
         };
 
+        // Status card (a WinUI InfoBar): the state, what it means, and the switch.
         g_stateLabel = make(L"STATIC", L"", SS_CENTERIMAGE, IDC_STATIC_STATE);
         SendMessageW(g_stateLabel, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont), TRUE);
+        g_messageLabel = make(L"STATIC", L"", SS_ENDELLIPSIS, IDC_STATIC_MESSAGE);
         g_toggleButton = make(L"BUTTON", L"", WS_TABSTOP, IDC_BTN_TOGGLE);
 
+        // A visible label rather than only the cue banner; screen readers also take it as the box's name.
+        SendMessageW(make(L"STATIC", L"Apps to close", 0, IDC_LBL_APPS), WM_SETFONT,
+                     reinterpret_cast<WPARAM>(strongFont), TRUE);
         g_editApp = make(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, IDC_EDIT_APP, WS_EX_CLIENTEDGE);
         SendMessageW(g_editApp, EM_SETCUEBANNER, TRUE,
                      reinterpret_cast<LPARAM>(L"Process name, e.g. notepad.exe"));
@@ -650,7 +707,7 @@ namespace
         ListView_SetExtendedListViewStyle(g_listView,
                                           LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         // A 1px-wide image list is the standard way to get taller, roomier rows.
-        ListView_SetImageList(g_listView, ImageList_Create(1, S(30), ILC_COLOR, 1, 0), LVSIL_SMALL);
+        ListView_SetImageList(g_listView, ImageList_Create(1, S(32), ILC_COLOR, 1, 0), LVSIL_SMALL);
         LVCOLUMNW column{};
         ListView_InsertColumn(g_listView, 0, &column); // width is set by LayoutControls
 
@@ -672,31 +729,41 @@ namespace
         const int width = client.right;
         const int height = client.bottom;
         const int margin = S(20);
-        const int row = S(30);
-        const int gap = S(12);
+        const int row = S(32);  // control height, as in Windows 11
+        const int line = S(20); // one line of body text
         const int inner = width - margin * 2;
-        const int statusHeight = S(20);
 
-        // Header: state on the left, pause/resume on the right.
+        // Status card: dot, state and Pause/Resume on the first row, what the state means under it.
+        const int padX = S(16);
+        const int padY = S(12);
         int y = margin;
-        MoveWindow(g_stateLabel, margin, y, inner - S(112), row, TRUE);
-        MoveWindow(g_toggleButton, width - margin - S(100), y, S(100), row, TRUE);
+        g_statusCard = {margin, y, width - margin, y + padY + row + line + padY};
+        const int textLeft = margin + padX + S(24);
+        const int buttonLeft = width - margin - padX - S(96);
+        g_statusDot = {margin + padX, y + padY, textLeft, y + padY + row};
+        MoveWindow(g_stateLabel, textLeft, y + padY, buttonLeft - S(8) - textLeft, row, TRUE);
+        MoveWindow(g_toggleButton, buttonLeft, y + padY, S(96), row, TRUE);
+        MoveWindow(g_messageLabel, textLeft, y + padY + row, width - margin - padX - textLeft, line, TRUE);
 
-        // Add row.
-        y += row + gap;
+        // Apps section: label, add row, then the list card filling the space above the footer.
+        y = g_statusCard.bottom + S(20);
+        MoveWindow(GetDlgItem(hwnd, IDC_LBL_APPS), margin, y, inner, line, TRUE);
+        y += line + S(8);
         MoveWindow(g_editApp, margin, y + S(1), inner - S(92), row - S(2), TRUE);
         MoveWindow(GetDlgItem(hwnd, IDC_BTN_ADD), width - margin - S(80), y, S(80), row, TRUE);
+        y += row + S(8);
 
-        // List fills whatever is left above the footer (action row + status line).
-        y += row + gap;
-        const int footerTop = height - margin - statusHeight - gap - row;
-        MoveWindow(g_listView, margin, y, inner, footerTop - gap - y, TRUE);
+        const int statusTop = height - margin - line;
+        const int footerTop = statusTop - S(8) - row;
+        g_listCard = {margin, y, width - margin, footerTop - S(12)};
+        const int inset = S(4); // keeps the list's square corners inside the card's rounded ones
+        MoveWindow(g_listView, margin + inset, y + inset, inner - inset * 2, g_listCard.bottom - y - inset * 2, TRUE);
         ListView_SetColumnWidth(g_listView, 0, LVSCW_AUTOSIZE_USEHEADER); // fill the list's width
 
         MoveWindow(GetDlgItem(hwnd, IDC_BTN_REMOVE), margin, footerTop, S(130), row, TRUE);
         MoveWindow(g_startupCheck, margin + S(146), footerTop, S(15), row, TRUE);
         MoveWindow(GetDlgItem(hwnd, IDC_LBL_STARTUP), margin + S(168), footerTop, S(140), row, TRUE);
-        MoveWindow(g_statusLabel, margin, height - margin - statusHeight, inner, statusHeight, TRUE);
+        MoveWindow(g_statusLabel, margin, statusTop, inner, line, TRUE);
     }
 
     void HandleListItemChanged(const NMLISTVIEW *info)
@@ -768,37 +835,26 @@ namespace
 
         case WM_CTLCOLORSTATIC:
         {
-            HDC dc = reinterpret_cast<HDC>(wParam);
-            COLORREF color = g_theme->text;
-            if (reinterpret_cast<HWND>(lParam) == g_stateLabel)
+            const HWND control = reinterpret_cast<HWND>(lParam);
+            if (control == g_stateLabel || control == g_messageLabel)
             {
-                std::lock_guard<std::mutex> lock(g_stateMutex);
-                color = g_state.active ? g_theme->active : g_theme->paused;
+                return ControlColors(reinterpret_cast<HDC>(wParam),
+                                     control == g_stateLabel ? g_theme->text : g_theme->subtle, StatusFill());
             }
-            else if (reinterpret_cast<HWND>(lParam) == g_statusLabel)
-            {
-                color = g_theme->subtle;
-            }
-            SetTextColor(dc, color);
-            SetBkColor(dc, g_theme->window);
-            return reinterpret_cast<LRESULT>(g_backgroundBrush);
+            return ControlColors(reinterpret_cast<HDC>(wParam),
+                                 control == g_statusLabel ? g_theme->subtle : g_theme->text, g_theme->window);
         }
 
         case WM_CTLCOLOREDIT:
-            SetTextColor(reinterpret_cast<HDC>(wParam), g_theme->text);
-            SetBkColor(reinterpret_cast<HDC>(wParam), g_theme->card);
-            return reinterpret_cast<LRESULT>(g_cardBrush);
+            return ControlColors(reinterpret_cast<HDC>(wParam), g_theme->text, g_theme->card);
 
         case WM_CTLCOLORBTN:
-            return reinterpret_cast<LRESULT>(g_backgroundBrush);
+            return ControlColors(reinterpret_cast<HDC>(wParam), g_theme->text,
+                                 reinterpret_cast<HWND>(lParam) == g_toggleButton ? StatusFill() : g_theme->window);
 
         case WM_ERASEBKGND:
-        {
-            RECT client{};
-            GetClientRect(hwnd, &client);
-            FillRect(reinterpret_cast<HDC>(wParam), &client, g_backgroundBrush);
+            PaintBackground(hwnd, reinterpret_cast<HDC>(wParam));
             return 1;
-        }
 
         case WM_SETTINGCHANGE: // the user switched Windows between light and dark
             if (lParam != 0 && wcscmp(reinterpret_cast<const wchar_t *>(lParam), L"ImmersiveColorSet") == 0)
@@ -954,12 +1010,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR commandLine, int)
     windowClass.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
     windowClass.hIconSm = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APPICON), IMAGE_ICON,
                                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
+    windowClass.style = CS_HREDRAW | CS_VREDRAW; // the cards are drawn to the window's size
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.lpszClassName = kWindowClass;
     RegisterClassExW(&windowClass);
 
     g_mainWindow = CreateWindowExW(0, kWindowClass, kWindowTitle,
-                                   WS_OVERLAPPEDWINDOW,
+                                   WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, // children are not painted over, so no flicker
                                    CW_USEDEFAULT, CW_USEDEFAULT, S(440), S(540),
                                    nullptr, nullptr, hInstance, nullptr);
     if (g_mainWindow == nullptr)

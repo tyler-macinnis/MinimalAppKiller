@@ -25,11 +25,15 @@ jobs:
       - name: Resolve version
         id: version
         shell: pwsh
+        # Read through env so an input can never be run as PowerShell code.
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            $version = '${{ inputs.version }}'.TrimStart('v')
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $version = $env:INPUT_VERSION.TrimStart('v')
           } else {
-            $version = '${{ github.ref_name }}'.TrimStart('v')
+            $version = $env:REF_NAME.TrimStart('v')
           }
           if ($version -notmatch '^\d+\.\d+\.\d+$') {
             Write-Error "Invalid version: '$version' (expected e.g. 1.0.0)"

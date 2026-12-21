@@ -38,7 +38,7 @@ Control and menu IDs are in `resource.h`. The version is in `version.h`, which t
 2. Add a `## [x.y.z] - date` entry to `CHANGELOG.md` (Keep a Changelog format).
 3. Push a `vx.y.z` tag.
 
-`release.yml` fails if the tag does not match `APP_VERSION_STRING` or if the CHANGELOG has no entry for that version. It publishes that entry as the release notes. Release asset names are set in `release.yml`'s `gh release create` line and linked from the README. Keep them in sync.
+`release.yml` fails if the tag does not match `APP_VERSION_STRING` or if the CHANGELOG has no entry for that version. It publishes that entry as the release notes. The installer's file name comes from `OutputBaseFilename` in `installer/MinimalAppKiller.iss`. `release.yml`'s `gh release create` line uploads it and `MinimalAppKiller.exe` by path (the text after `#` is only a display label), and the README lists both file names. Keep all three in sync.
 
 ## Conventions
 

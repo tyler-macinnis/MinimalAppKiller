@@ -24,7 +24,7 @@ Grab one of these from [Releases](https://github.com/tyler-macinnis/MinimalAppKi
 
 | To | Do this |
 | --- | --- |
-| Add an app | Type its process name (`notepad` or `notepad.exe`) and press Enter |
+| Add an app | Click the arrow beside the box and pick a running app, or type its process name (`notepad` or `notepad.exe`). Then press Enter |
 | Turn one app on or off | Tick or untick its checkbox |
 | Remove apps | Select them and press Delete |
 | Stop everything for a while | **Pause**, then **Resume** |
@@ -33,7 +33,7 @@ Grab one of these from [Releases](https://github.com/tyler-macinnis/MinimalAppKi
 
 Closing or minimizing the window keeps it running in the tray. Double-click the tray icon to bring it back.
 
-Process names are in Task Manager under **Details**. Settings live in `%APPDATA%\MinimalAppKiller\settings.ini`.
+For an app that is not running, its process name is in Task Manager under **Details**. Settings live in `%APPDATA%\MinimalAppKiller\settings.ini`.
 
 > [!WARNING]
 > Apps are closed forcefully, so unsaved work in them is lost. Some processes need the app to run as administrator. Critical Windows processes cannot be added.

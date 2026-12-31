@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-31
+
+### Added
+
+- Pick an app from what is running. The arrow beside the Add box lists the apps running now, so you no longer have to look up a process name. Picking one fills the box, and Enter or Add confirms it.
+
+### Changed
+
+- `sihost.exe`, `ctfmon.exe` and `fontdrvhost.exe` are now protected and cannot be added. Existing entries for them are dropped.
+
+### Fixed
+
+- A path pasted with quotes around it (Windows 11 "Copy as path") was saved as a name that never matched. It is now cut down to the file name like any other path.
+
 ## [1.3.0] - 2026-12-11
 
 ### Changed
